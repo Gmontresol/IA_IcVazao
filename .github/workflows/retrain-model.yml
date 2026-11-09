@@ -1,0 +1,43 @@
+name: Retreinar modelo de vazao
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 12 1 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TB_URL: ${{ secrets.TB_URL }}
+      TB_DEVICE_ID: ${{ secrets.TB_DEVICE_ID }}
+      TB_API_KEY: ${{ secrets.TB_API_KEY }}
+      TB_USERNAME: ${{ secrets.TB_USERNAME }}
+      TB_PASSWORD: ${{ secrets.TB_PASSWORD }}
+      TRAINING_LOOKBACK_DAYS: "90"
+      MIN_TRAINING_SAMPLES: "60"
+      MIN_SAMPLES_PER_ACTION: "10"
+      MIN_SESSIONS: "4"
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Instalar bibliotecas
+        run: python -m pip install -r requirements.txt
+      - name: Buscar telemetria e treinar candidato
+        run: python retrain_model.py
+      - name: Salvar candidato e metricas
+        uses: actions/upload-artifact@v4
+        with:
+          name: modelo-vazao-candidato
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
