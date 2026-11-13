@@ -1,3 +1,5 @@
+"""Treina recomendações angulares somente com eventos reais revisados."""
+
 import json
 import math
 import os
@@ -8,20 +10,26 @@ from pathlib import Path
 
 import pandas as pd
 import requests
-from sklearn.metrics import balanced_accuracy_score, classification_report, confusion_matrix, f1_score
+from sklearn.metrics import balanced_accuracy_score, classification_report, confusion_matrix, f1_score, mean_absolute_error
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.tree import DecisionTreeClassifier
 
-ACTIONS = ["increase", "decrease", "hold"]
-FEATURES = ["flow_mean_lpm", "flow_std_lpm", "target_min_lpm",
-            "target_max_lpm", "duration_prev_s"]
-KEYS = ["session_id", "event", *FEATURES, "correct_action"]
 DAY_MS = 86_400_000
 DAILY_LIMIT = 5000
+ANGLE_STEPS = [-5, -2, -1, 0, 1, 2, 5]
+LABELS = ["close_5", "close_2", "close_1", "hold", "open_1", "open_2", "open_5"]
+LABEL_TO_DELTA = {"close_5": -5, "close_2": -2, "close_1": -1, "hold": 0,
+                  "open_1": 1, "open_2": 2, "open_5": 5}
+FEATURES = ["flow_ratio", "flow_std_ratio", "target_flow_lpm", "valve_angle_deg", "duration_prev_s"]
+RAW_KEYS = [
+    "session_id", "event", "data_source", "label_reviewed",
+    "flow_mean_lpm", "flow_std_lpm", "target_flow_lpm", "valve_angle_deg",
+    "duration_prev_s", "correct_delta_deg", "outcome_flow_lpm",
+]
 
 
 class TrainingSkipped(Exception):
-    """O job não tem dados suficientes para treinar um candidato válido."""
+    """Dados reais ainda insuficientes para criar um candidato confiável."""
 
 
 def integer_env(name, default):
@@ -29,6 +37,13 @@ def integer_env(name, default):
         return int(os.getenv(name, str(default)))
     except ValueError as exc:
         raise RuntimeError(f"{name} deve ser inteiro.") from exc
+
+
+def float_env(name, default):
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError as exc:
+        raise RuntimeError(f"{name} deve ser numérico.") from exc
 
 
 def thingsboard_session():
@@ -58,68 +73,86 @@ def thingsboard_session():
 
 def fetch_history(base, session, device_id, lookback_days):
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    first_ms = now_ms - lookback_days * DAY_MS
-    cursor = first_ms
-    day_frames = []
-
+    cursor = now_ms - lookback_days * DAY_MS
+    frames = []
     while cursor <= now_ms:
         end = min(cursor + DAY_MS - 1, now_ms)
         response = session.get(
             f"{base}/api/plugins/telemetry/DEVICE/{device_id}/values/timeseries",
             params={
-                "keys": ",".join(KEYS),
-                "startTs": cursor,
-                "endTs": end,
-                "limit": DAILY_LIMIT,
-                "agg": "NONE",
-                "orderBy": "ASC",
+                "keys": ",".join(RAW_KEYS), "startTs": cursor, "endTs": end,
+                "limit": DAILY_LIMIT, "agg": "NONE", "orderBy": "ASC",
             },
             timeout=60,
         )
         response.raise_for_status()
         payload = response.json()
         frame = None
-        for key in KEYS:
+        for key in RAW_KEYS:
             points = payload.get(key, [])
             if len(points) >= DAILY_LIMIT:
                 warnings.warn(f"{key} atingiu o limite diário de {DAILY_LIMIT} pontos.")
             if points:
-                part = pd.DataFrame(
-                    [{"ts": int(p["ts"]), key: p.get("value")} for p in points]
-                )
+                part = pd.DataFrame([{"ts": int(p["ts"]), key: p.get("value")} for p in points])
                 frame = part if frame is None else frame.merge(part, on="ts", how="outer")
         if frame is not None:
-            day_frames.append(frame)
+            frames.append(frame)
         cursor = end + 1
-
-    if not day_frames:
+    if not frames:
         return pd.DataFrame()
-    return pd.concat(day_frames, ignore_index=True).drop_duplicates("ts").sort_values("ts")
+    return pd.concat(frames, ignore_index=True).drop_duplicates("ts").sort_values("ts")
 
 
-def prepare_data(raw):
-    required = ["ts", *KEYS]
-    missing = [key for key in required if key not in raw.columns]
+def action_label(delta):
+    delta = int(delta)
+    if delta not in ANGLE_STEPS:
+        return None
+    if delta < 0:
+        return f"close_{abs(delta)}"
+    if delta > 0:
+        return f"open_{delta}"
+    return "hold"
+
+
+def prepare_real_data(raw):
+    missing = [key for key in ["ts", *RAW_KEYS] if key not in raw.columns]
     if missing:
         raise TrainingSkipped(
-            "Ainda faltam campos no ThingsBoard: " + ", ".join(missing)
-            + ". O firmware precisa registrar eventos rotulados antes do treinamento."
+            "Ainda faltam campos para treinar com dados reais revisados: "
+            + ", ".join(missing)
+            + ". Registre esses campos no ThingsBoard antes de treinar."
         )
 
     df = raw.copy()
     df["event"] = df["event"].astype(str).str.strip().str.lower()
+    df["data_source"] = df["data_source"].astype(str).str.strip().str.lower()
+    df["label_reviewed"] = df["label_reviewed"].astype(str).str.strip().str.lower()
+    # Synthetic simulation rows are explicitly excluded from this training path.
+    df = df[(df["data_source"] == "real") & (df["label_reviewed"] == "true")]
     df = df[df["event"] == "regime_change"].copy()
-    for feature in FEATURES:
-        df[feature] = pd.to_numeric(df[feature], errors="coerce")
+    for key in ["flow_mean_lpm", "flow_std_lpm", "target_flow_lpm", "valve_angle_deg",
+                "duration_prev_s", "correct_delta_deg", "outcome_flow_lpm"]:
+        df[key] = pd.to_numeric(df[key], errors="coerce")
     df["session_id"] = df["session_id"].astype(str).str.strip()
-    df["correct_action"] = df["correct_action"].astype(str).str.strip().str.lower()
-    df = df.dropna(subset=["ts", "session_id", "correct_action", *FEATURES])
-    df = df[df["correct_action"].isin(ACTIONS)].copy()
-    df = df[df["target_max_lpm"] > df["target_min_lpm"]]
+    df = df.dropna(subset=["ts", "session_id", "flow_mean_lpm", "flow_std_lpm",
+                           "target_flow_lpm", "valve_angle_deg", "duration_prev_s",
+                           "correct_delta_deg", "outcome_flow_lpm"])
+    df = df[(df["target_flow_lpm"] > 0) & (df["flow_std_lpm"] >= 0)
+            & df["valve_angle_deg"].between(0, 90)
+            & (df["duration_prev_s"] >= 0)]
+    df["correct_delta_deg"] = df["correct_delta_deg"].round().astype(int)
+    df["label"] = df["correct_delta_deg"].map(action_label)
+    df = df[df["label"].notna()].copy()
     if df.empty:
         raise TrainingSkipped(
-            "Não há eventos regime_change com rótulos válidos no período consultado."
+            "Não encontrei eventos reais revisados com rótulos de ajuste válidos. "
+            "Os dados sintéticos não entram neste treinamento."
         )
+    df["flow_ratio"] = df["flow_mean_lpm"] / df["target_flow_lpm"]
+    df["flow_std_ratio"] = df["flow_std_lpm"] / df["target_flow_lpm"]
+    df = df[df["flow_ratio"].between(0, 2.5) & df["flow_std_ratio"].between(0, 0.2)]
+    if df.empty:
+        raise TrainingSkipped("Os eventos reais estão fora dos limites de entrada definidos.")
     return df
 
 
@@ -133,10 +166,8 @@ def emit_node(model, node, indent=2):
     left, right = tree.children_left[node], tree.children_right[node]
     if left == right:
         values = tree.value[node][0].astype(float)
-        total = values.sum()
-        probs = values / total if total else values
-        index = int(probs.argmax())
-        return f"{pad}return {{action: {js_string(model.classes_[index])}, confidence: {probs[index]:.6f}}};"
+        index = int(values.argmax())
+        return f"{pad}return {{action: {js_string(model.classes_[index])}}};"
     feature = FEATURES[int(tree.feature[node])]
     threshold = float(tree.threshold[node])
     return (
@@ -148,38 +179,49 @@ def emit_node(model, node, indent=2):
     )
 
 
-def make_js(model, version):
+def make_js(model, version, bounds):
     tree_code = emit_node(model, 0, 2)
-    return f"""// Candidato treinado em {version}. Revise metrics.json antes de publicar.
-function predictFlowModel(x) {{
+    bounds_js = json.dumps(bounds, ensure_ascii=True)
+    return f"""// Candidato treinado somente com eventos reais revisados.
+// Gera um passo sugerido; não aciona a válvula. Revise e valide antes do uso.
+function predictValveModel(x) {{
 {tree_code}
 }}
 var mean = Number(msg.flow_mean_lpm);
 var std = Number(msg.flow_std_lpm);
-var minFlow = Number(msg.target_min_lpm);
-var maxFlow = Number(msg.target_max_lpm);
+var target = Number(msg.target_flow_lpm);
+var angle = Number(msg.valve_angle_deg);
 var duration = Number(msg.duration_prev_s);
-if (isNaN(mean) || isNaN(std) || isNaN(minFlow) || isNaN(maxFlow) ||
-    isNaN(duration) || maxFlow <= minFlow || std < 0 || duration < 0) {{
-  throw 'Dados invalidos para o modelo de vazao';
+if (![mean, std, target, angle, duration].every(Number.isFinite) ||
+    target <= 0 || std < 0 || angle < 0 || angle > 90 || duration < 0) {{
+  return {{msg: {{recommendation: 'abstain', delta_angle_deg: 0, applied: false,
+                 reason: 'invalid_or_missing_input'}}, metadata: metadata, msgType: msgType}};
 }}
-var prediction = predictFlowModel({{
-  flow_mean_lpm: mean, flow_std_lpm: std,
-  target_min_lpm: minFlow, target_max_lpm: maxFlow,
-  duration_prev_s: duration
-}});
-var result = {{
-  method: 'flowRecommendation',
-  params: {{action: prediction.action, confidence: prediction.confidence,
-            reason: 'decision_tree_model'}},
-  action: prediction.action,
-  confidence: prediction.confidence,
-  algorithm: 'decision-tree-v1',
-  model_version: {js_string(version)},
-  applied: false
-}};
-return {{msg: result, metadata: metadata, msgType: msgType}};
+var x = {{flow_ratio: mean / target, flow_std_ratio: std / target,
+          target_flow_lpm: target, valve_angle_deg: angle, duration_prev_s: duration}};
+var bounds = {bounds_js};
+for (var key in bounds) {{
+  if (x[key] < bounds[key][0] || x[key] > bounds[key][1]) {{
+    return {{msg: {{recommendation: 'abstain', delta_angle_deg: 0, applied: false,
+                   reason: 'outside_real_training_range'}}, metadata: metadata, msgType: msgType}};
+  }}
+}}
+var prediction = predictValveModel(x);
+var delta = {{close_5: -5, close_2: -2, close_1: -1, hold: 0,
+              open_1: 1, open_2: 2, open_5: 5}}[prediction.action];
+return {{msg: {{recommendation: prediction.action, delta_angle_deg: delta,
+               model_version: {js_string(version)}, applied: false,
+               source: 'real_reviewed_events'}}, metadata: metadata, msgType: msgType}};
 """
+
+
+def select_group_split(X, y, groups):
+    for train_idx, test_idx in GroupShuffleSplit(
+        n_splits=50, test_size=0.25, random_state=42
+    ).split(X, y, groups):
+        if set(y.iloc[train_idx]) == set(LABELS) and set(y.iloc[test_idx]) == set(LABELS):
+            return train_idx, test_idx
+    raise TrainingSkipped("As sessões ainda não cobrem todas as ações no treino e validação.")
 
 
 def main():
@@ -187,78 +229,87 @@ def main():
     if not device_id:
         raise RuntimeError("Configure TB_DEVICE_ID.")
     lookback = integer_env("TRAINING_LOOKBACK_DAYS", 90)
-    min_samples = integer_env("MIN_TRAINING_SAMPLES", 60)
+    min_samples = integer_env("MIN_TRAINING_SAMPLES", 140)
     min_per_action = integer_env("MIN_SAMPLES_PER_ACTION", 10)
     min_sessions = integer_env("MIN_SESSIONS", 4)
+    min_balanced_accuracy = float_env("MIN_BALANCED_ACCURACY", 0.70)
 
     base, session = thingsboard_session()
     raw = fetch_history(base, session, device_id, lookback)
     if raw.empty:
         raise TrainingSkipped("Nenhuma telemetria encontrada no período consultado.")
-    df = prepare_data(raw)
+    df = prepare_real_data(raw)
     if len(df) < min_samples:
-        raise TrainingSkipped(f"Há {len(df)} exemplos rotulados; mínimo: {min_samples}.")
-    counts = df["correct_action"].value_counts()
-    lacking = [a for a in ACTIONS if counts.get(a, 0) < min_per_action]
+        raise TrainingSkipped(f"Há {len(df)} rótulos reais revisados; mínimo: {min_samples}.")
+    counts = df["label"].value_counts()
+    lacking = [label for label in LABELS if counts.get(label, 0) < min_per_action]
     if lacking:
-        detail = ", ".join(f"{a}={counts.get(a, 0)}" for a in ACTIONS)
-        raise TrainingSkipped(f"Poucos exemplos por ação ({detail}); mínimo por ação: {min_per_action}.")
+        detail = ", ".join(f"{label}={counts.get(label, 0)}" for label in LABELS)
+        raise TrainingSkipped(f"Poucos exemplos por passo ({detail}); mínimo por passo: {min_per_action}.")
     if df["session_id"].nunique() < min_sessions:
-        raise TrainingSkipped(f"São necessárias {min_sessions} sessões diferentes.")
+        raise TrainingSkipped(f"São necessárias {min_sessions} sessões reais diferentes.")
 
-    X, y, groups = df[FEATURES], df["correct_action"], df["session_id"]
-    splitter = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42)
-    train_idx, test_idx = next(splitter.split(X, y, groups))
+    X, y, groups = df[FEATURES], df["label"], df["session_id"]
+    train_idx, test_idx = select_group_split(X, y, groups)
     X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
     y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
-    if set(y_train.unique()) != set(ACTIONS):
-        raise TrainingSkipped("A divisão por sessões deixou uma ação fora do treino; colete mais sessões rotuladas.")
-
     model = DecisionTreeClassifier(
-        max_depth=4,
-        min_samples_leaf=max(3, math.ceil(len(X_train) * 0.03)),
+        max_depth=6,
+        min_samples_leaf=max(10, math.ceil(len(X_train) * 0.02)),
         class_weight="balanced",
         random_state=42,
     )
     model.fit(X_train, y_train)
-    pred = model.predict(X_test)
-    balanced = float(balanced_accuracy_score(y_test, pred))
-    macro_f1 = float(f1_score(y_test, pred, labels=ACTIONS, average="macro", zero_division=0))
-    report = classification_report(y_test, pred, labels=ACTIONS, output_dict=True, zero_division=0)
-    matrix = confusion_matrix(y_test, pred, labels=ACTIONS).tolist()
+    predictions = model.predict(X_test)
+    balanced = float(balanced_accuracy_score(y_test, predictions))
+    if balanced < min_balanced_accuracy:
+        raise TrainingSkipped(
+            f"Validação por sessão abaixo do limite: {balanced:.3f}; "
+            f"mínimo configurado: {min_balanced_accuracy:.3f}. Ainda não gerei candidato."
+        )
 
+    macro_f1 = float(f1_score(y_test, predictions, labels=LABELS, average="macro", zero_division=0))
+    actual_delta = [LABEL_TO_DELTA[label] for label in y_test]
+    predicted_delta = [LABEL_TO_DELTA[label] for label in predictions]
+    mae_delta = float(mean_absolute_error(actual_delta, predicted_delta))
     version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    bounds = {feature: [float(X_train[feature].min()), float(X_train[feature].max())]
+              for feature in FEATURES}
     out = Path("artifacts")
     out.mkdir(exist_ok=True)
-    (out / "ThingsBoard_Modelo_Vazao.js").write_text(make_js(model, version), encoding="utf-8")
+    (out / "ThingsBoard_Modelo_Ajuste_Valvula.js").write_text(
+        make_js(model, version, bounds), encoding="utf-8"
+    )
     metrics = {
         "model_version": version,
+        "data_source": "real_reviewed_events_only",
         "lookback_days": lookback,
-        "labeled_events": int(len(df)),
+        "labeled_real_events": int(len(df)),
         "sessions": int(df["session_id"].nunique()),
         "features": FEATURES,
-        "target": "correct_action",
-        "action_counts": {a: int(counts.get(a, 0)) for a in ACTIONS},
-        "balanced_accuracy": balanced,
-        "macro_f1": macro_f1,
-        "confusion_matrix_labels": ACTIONS,
-        "confusion_matrix": matrix,
-        "classification_report": report,
-        "note": "Confidence da folha não é probabilidade calibrada. Revise antes de instalar.",
+        "target": "correct_delta_deg",
+        "action_counts": {label: int(counts.get(label, 0)) for label in LABELS},
+        "balanced_accuracy_held_out_sessions": balanced,
+        "macro_f1_held_out_sessions": macro_f1,
+        "mae_delta_degrees_held_out_sessions": mae_delta,
+        "training_input_bounds": bounds,
+        "confusion_matrix_labels": LABELS,
+        "confusion_matrix": confusion_matrix(y_test, predictions, labels=LABELS).tolist(),
+        "classification_report": classification_report(y_test, predictions, labels=LABELS, output_dict=True, zero_division=0),
+        "note": "Candidate only; recommendations are not applied automatically. Validate on the real process.",
     }
     (out / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Candidato {version}: {len(df)} eventos em {df['session_id'].nunique()} sessões")
-    print(f"Balanced accuracy={balanced:.3f}; macro F1={macro_f1:.3f}")
-    print("Arquivos em artifacts/. O workflow não substitui automaticamente o modelo ativo.")
+    print(f"Candidato {version}: {len(df)} eventos reais revisados em {df['session_id'].nunique()} sessões")
+    print(f"Balanced accuracy={balanced:.3f}; macro F1={macro_f1:.3f}; MAE={mae_delta:.2f} graus")
+    print("O candidato só usa dados marcados data_source=real e label_reviewed=true.")
+    print("Ele sugere um passo angular e nunca aplica a mudança automaticamente.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except TrainingSkipped as exc:
-        # Sem dados rotulados é uma condição esperada no início do projeto.
-        # Status 0 mantém o workflow verde, mas nenhum modelo é criado.
-        print(f"::notice title=Treinamento pulado::{exc}")
+        print(f"::notice title=Treinamento real pulado::{exc}")
         sys.exit(0)
     except requests.HTTPError as exc:
         code = exc.response.status_code if exc.response is not None else "?"
