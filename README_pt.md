@@ -1,21 +1,27 @@
-# Treinamento periódico do modelo de vazão
+# Treinamento de recomendações de válvula
 
-Este projeto agenda treinamento mensal no GitHub Actions. O Python consulta a telemetria histórica do ThingsBoard Cloud, treina uma árvore de decisão e salva um script candidato e métricas como artefato. Não há upload manual de CSV por leitura.
+O projeto separa a simulação do treinamento operacional. O workflow mensal consulta o ThingsBoard, aceita somente eventos marcados como reais e revisados, treina uma árvore de decisão e salva um candidato para recomendar passos discretos de válvula: fechar/abrir 1°, 2° ou 5°, ou manter. A recomendação é retornada como sugestão e nunca aplicada automaticamente.
 
-## Dados necessários no ThingsBoard
+## Campos necessários para treinamento real
 
-Cada evento de treinamento deve ser enviado em uma única mensagem, com timestamp compartilhado:
+Cada evento deve ser enviado em uma única mensagem MQTT/telemetria, com timestamp compartilhado:
 
-- session_id: identificador do ciclo.
-- event: regime_change.
-- flow_mean_lpm, flow_std_lpm.
-- target_min_lpm, target_max_lpm.
-- duration_prev_s.
-- correct_action: increase, decrease ou hold, revisado conforme o processo/resultado.
+| Campo | Significado |
+| --- | --- |
+| `session_id` | Identificador do ciclo ou lote observado. |
+| `event` | `regime_change` quando a vazão entra em um novo estado estável. |
+| `data_source` | Literal `real`; linhas sintéticas são excluídas pelo script. |
+| `label_reviewed` | `true` somente depois de uma pessoa revisar a ação e o resultado. |
+| `flow_mean_lpm`, `flow_std_lpm` | Média e variação medidas antes do ajuste. |
+| `target_flow_lpm` | Vazão desejada nesse processo. |
+| `valve_angle_deg` | Ângulo atual da válvula antes do ajuste, de 0° a 90°. |
+| `duration_prev_s` | Tempo que o estado observado durou. |
+| `correct_delta_deg` | Ajuste revisado: `-5`, `-2`, `-1`, `0`, `1`, `2` ou `5`. Negativo fecha; positivo abre. |
+| `outcome_flow_lpm` | Vazão estável medida depois do ajuste. Serve para revisar o rótulo, não entra como entrada do modelo. |
 
-O firmware atual ainda não envia event, session_id, duration_prev_s ou correct_action. Enquanto esses campos ou a quantidade mínima de exemplos estiverem faltando, o GitHub Actions termina como sucesso com o aviso “Treinamento pulado” e não gera um modelo. Isso é um resultado esperado: significa que a coleta pode continuar, mas ainda não existe base rotulada para aprender. Não copie automaticamente a recomendação antiga para correct_action; ela precisa representar a ação correta ou ser validada pelo resultado.
+Não crie `correct_delta_deg` só comparando vazão e alvo se a ideia é que o modelo aprenda com resultados reais: isso apenas repetiria uma regra escolhida. Registre o passo realmente aprovado e marque `label_reviewed=true` depois de observar a resposta. Se o sistema ainda não mede ângulo, posição ou ação aplicada, o treinamento de graus precisa esperar essa instrumentação.
 
-Para a futura automação, registre também o comando aplicado e o resultado (por exemplo, volume final, erro de enchimento, abertura da válvula e velocidade da esteira). O modelo atual não usa esses campos ainda.
+O treinamento real filtra `data_source=real` e `label_reviewed=true`, separa sessões inteiras entre treino e validação, exige pelo menos 140 eventos, 10 exemplos por passo e 4 sessões. O candidato só é produzido se a balanced accuracy em sessões não usadas no treino atingir 0,70. Se não houver dados suficientes ou a validação falhar, o workflow termina com aviso e sem modelo. Entradas fora da faixa vista no treinamento recebem `abstain` (sem recomendação).
 
 ## Colocar no GitHub pelo navegador
 
@@ -31,11 +37,11 @@ Para a futura automação, registre também o comando aplicado e o resultado (po
 
 O código prioriza TB_API_KEY quando preenchida. O token MQTT do dispositivo não serve para consultar o histórico pela API REST. Nunca escreva credenciais no código ou em logs. GitHub Actions permite guardar credenciais como secrets; limite as permissões da chave.
 
-## Baixar e usar o resultado
+## Baixar e revisar o candidato real
 
-Quando a execução concluir, baixe o artefato modelo-vazao-candidato e examine metrics.json. Confira a matriz de confusão e o número de exemplos em cada classe. O script JavaScript candidato não é instalado automaticamente no ThingsBoard: revise as métricas e então atualize o nó Script Transformation do Rule Engine.
+Quando a execução concluir, baixe o artefato modelo-vazao-candidato e examine metrics.json. Confira a matriz de confusão, o erro angular e o número de exemplos por passo. O script JavaScript candidato não é instalado automaticamente no ThingsBoard. Revise-o e valide-o antes de qualquer uso.
 
-O job exige no mínimo 60 exemplos rotulados, 10 por ação e 4 sessões diferentes. São limites iniciais conservadores, configurados no workflow. O script usa uma divisão por sessões para avaliar dados de ciclos diferentes. O artefato só é publicado quando um candidato de modelo foi realmente treinado.
+O job de treinamento real produz artefato somente se os limites de volume e qualidade forem alcançados. A validação por sessões evita que eventos do mesmo ciclo apareçam ao mesmo tempo no treino e na avaliação.
 
 ## Simulação física de recomendações de ângulo
 
@@ -47,10 +53,14 @@ A simulação tem um perfil de bancada e outro cenário industrial hipotético d
 
 Para executar: abra Actions, selecione **Simular recomendacoes de valvula** e clique em **Run workflow**. Baixe o artefato `simulacao-valvula-nao-real`. Não envie seu CSV ao ThingsBoard nem instale o JavaScript de simulação no Rule Engine. Quando houver montagem real, colete ângulo, pressão, vazão e resposta após cada ajuste; esses dados calibrarão o modelo.
 
+## Como as simulações se relacionam com dados reais
+
+O workflow de simulação gera exemplos plausíveis por um modelo matemático explícito e treina um candidato separado. Ele serve para exercitar a geração de dados, a estrutura das recomendações e o relatório de métricas. O treinamento real não mistura nem usa os rótulos simulados; aprende somente quando os eventos reais revisados descritos acima forem registrados.
+
 ## Arquitetura e limites
 
 - ThingsBoard recebe e guarda a telemetria.
-- ThingsBoard executa a inferência ao vivo no Rule Engine e envia flowRecommendation por RPC.
+- ThingsBoard pode executar inferência no Rule Engine e enviar uma sugestão ao LCD depois da validação e integração.
 - GitHub Actions faz o retreinamento em lote mensal, não decisões em tempo real.
-- O script atual só prepara um candidato; ele não controla válvula ou esteira.
+- O script produz apenas um candidato e nunca controla válvula ou esteira.
 - Antes de ativar atuadores, implemente limites, intertravamentos, parada manual e comportamento seguro na perda de comunicação.
