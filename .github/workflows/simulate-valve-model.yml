@@ -1,0 +1,31 @@
+name: Simular recomendacoes de valvula
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Instalar bibliotecas
+        run: python -m pip install -r requirements.txt
+      - name: Gerar dados e treinar candidato somente de simulacao
+        run: python simulate_valve_recommendations.py
+      - name: Salvar artefatos de simulacao
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulacao-valvula-nao-real
+          path: artifacts_valve_simulation/
+          if-no-files-found: error
+          retention-days: 30
