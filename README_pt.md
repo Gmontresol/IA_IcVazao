@@ -13,7 +13,7 @@ Cada evento de treinamento deve ser enviado em uma única mensagem, com timestam
 - duration_prev_s.
 - correct_action: increase, decrease ou hold, revisado conforme o processo/resultado.
 
-O firmware atual ainda não envia event, session_id, duration_prev_s ou correct_action. O workflow falhará com explicação até esses campos existirem. Não copie automaticamente a recomendação antiga para correct_action; ela precisa representar a ação correta ou ser validada pelo resultado.
+O firmware atual ainda não envia event, session_id, duration_prev_s ou correct_action. Enquanto esses campos ou a quantidade mínima de exemplos estiverem faltando, o GitHub Actions termina como sucesso com o aviso “Treinamento pulado” e não gera um modelo. Isso é um resultado esperado: significa que a coleta pode continuar, mas ainda não existe base rotulada para aprender. Não copie automaticamente a recomendação antiga para correct_action; ela precisa representar a ação correta ou ser validada pelo resultado.
 
 Para a futura automação, registre também o comando aplicado e o resultado (por exemplo, volume final, erro de enchimento, abertura da válvula e velocidade da esteira). O modelo atual não usa esses campos ainda.
 
@@ -35,7 +35,7 @@ O código prioriza TB_API_KEY quando preenchida. O token MQTT do dispositivo nã
 
 Quando a execução concluir, baixe o artefato modelo-vazao-candidato e examine metrics.json. Confira a matriz de confusão e o número de exemplos em cada classe. O script JavaScript candidato não é instalado automaticamente no ThingsBoard: revise as métricas e então atualize o nó Script Transformation do Rule Engine.
 
-O job exige no mínimo 60 exemplos rotulados, 10 por ação e 4 sessões diferentes. São limites iniciais conservadores, configurados no workflow. O script usa uma divisão por sessões para avaliar dados de ciclos diferentes.
+O job exige no mínimo 60 exemplos rotulados, 10 por ação e 4 sessões diferentes. São limites iniciais conservadores, configurados no workflow. O script usa uma divisão por sessões para avaliar dados de ciclos diferentes. O artefato só é publicado quando um candidato de modelo foi realmente treinado.
 
 ## Arquitetura e limites
 
