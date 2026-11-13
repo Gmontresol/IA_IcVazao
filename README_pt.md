@@ -37,6 +37,14 @@ Quando a execução concluir, baixe o artefato modelo-vazao-candidato e examine 
 
 O job exige no mínimo 60 exemplos rotulados, 10 por ação e 4 sessões diferentes. São limites iniciais conservadores, configurados no workflow. O script usa uma divisão por sessões para avaliar dados de ciclos diferentes. O artefato só é publicado quando um candidato de modelo foi realmente treinado.
 
+## Simular o pipeline antes de ter eventos reais
+
+O workflow manual **Simular treinamento de vazao** gera eventos sintéticos com semente fixa e uma regra transparente: abaixo da faixa = increase; acima = decrease; dentro = hold. Ele divide as sessões de treino e avaliação para que eventos de uma mesma sessão não apareçam nos dois grupos.
+
+Essa simulação serve para conferir a geração de dados, o treinamento e as métricas sem enviar nada ao ThingsBoard. O modelo resultante apenas aprende a imitar a regra usada para criar os rótulos; não descobre o comportamento de uma fábrica e não deve ser instalado no Rule Engine, ligado ao LCD como recomendação real, ou usado para comandar válvulas/esteiras. Para treinar recomendações reais, será necessário registrar e revisar a ação correta e o resultado do processo.
+
+Para executar: abra Actions, selecione **Simular treinamento de vazao** e clique em **Run workflow**. Baixe o artefato `simulacao-vazao-nao-usar-em-operacao`; os nomes dos arquivos e as métricas identificam claramente que os dados são sintéticos.
+
 ## Arquitetura e limites
 
 - ThingsBoard recebe e guarda a telemetria.
