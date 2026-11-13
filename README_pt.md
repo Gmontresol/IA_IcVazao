@@ -37,13 +37,15 @@ Quando a execução concluir, baixe o artefato modelo-vazao-candidato e examine 
 
 O job exige no mínimo 60 exemplos rotulados, 10 por ação e 4 sessões diferentes. São limites iniciais conservadores, configurados no workflow. O script usa uma divisão por sessões para avaliar dados de ciclos diferentes. O artefato só é publicado quando um candidato de modelo foi realmente treinado.
 
-## Simular o pipeline antes de ter eventos reais
+## Simulação física de recomendações de ângulo
 
-O workflow manual **Simular treinamento de vazao** gera eventos sintéticos com semente fixa e uma regra transparente: abaixo da faixa = increase; acima = decrease; dentro = hold. Ele divide as sessões de treino e avaliação para que eventos de uma mesma sessão não apareçam nos dois grupos.
+O workflow manual **Simular recomendacoes de valvula** gera 7.200 eventos sintéticos em sessões independentes. O simulador parametriza uma curva de válvula rotativa, pressão, capacidade, atraso de resposta de primeira ordem e ruído de medição. Para cada evento, compara passos candidatos de −5°, −2°, −1°, 0°, +1°, +2° e +5° e escolhe o que reduz melhor o erro de vazão dentro do horizonte simulado, respeitando limites de 0° a 90°.
 
-Essa simulação serve para conferir a geração de dados, o treinamento e as métricas sem enviar nada ao ThingsBoard. O modelo resultante apenas aprende a imitar a regra usada para criar os rótulos; não descobre o comportamento de uma fábrica e não deve ser instalado no Rule Engine, ligado ao LCD como recomendação real, ou usado para comandar válvulas/esteiras. Para treinar recomendações reais, será necessário registrar e revisar a ação correta e o resultado do processo.
+Os parâmetros e rótulos são explícitos e reprodutíveis por semente fixa; nenhum LLM inventa os dados. As sessões ficam separadas entre treino e validação. O artefato inclui CSV, modelo candidato e métricas, todos identificados como sintéticos. A validação mede apenas a capacidade de reproduzir esse simulador, não a precisão no equipamento real.
 
-Para executar: abra Actions, selecione **Simular treinamento de vazao** e clique em **Run workflow**. Baixe o artefato `simulacao-vazao-nao-usar-em-operacao`; os nomes dos arquivos e as métricas identificam claramente que os dados são sintéticos.
+A simulação tem um perfil de bancada e outro cenário industrial hipotético de 1.000 a 5.000 L/h. O perfil industrial serve para estudar escalas, mas não amplia a faixa do sensor. O YF-S201 é especificado em torno de 1–30 L/min; portanto, ele não cobre o extremo de 5.000 L/h (83,3 L/min). O tipo de válvula, curva Cv, pressão e tempo de resposta precisam ser medidos e ajustados antes de interpretar ângulos como recomendações reais.
+
+Para executar: abra Actions, selecione **Simular recomendacoes de valvula** e clique em **Run workflow**. Baixe o artefato `simulacao-valvula-nao-real`. Não envie seu CSV ao ThingsBoard nem instale o JavaScript de simulação no Rule Engine. Quando houver montagem real, colete ângulo, pressão, vazão e resposta após cada ajuste; esses dados calibrarão o modelo.
 
 ## Arquitetura e limites
 
