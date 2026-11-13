@@ -20,6 +20,10 @@ DAY_MS = 86_400_000
 DAILY_LIMIT = 5000
 
 
+class TrainingSkipped(Exception):
+    """O job não tem dados suficientes para treinar um candidato válido."""
+
+
 def integer_env(name, default):
     try:
         return int(os.getenv(name, str(default)))
@@ -97,9 +101,9 @@ def prepare_data(raw):
     required = ["ts", *KEYS]
     missing = [key for key in required if key not in raw.columns]
     if missing:
-        raise RuntimeError(
-            "Telemetria incompleta no ThingsBoard. Faltam: " + ", ".join(missing)
-            + ". Adicione os campos de evento e rótulo antes de treinar."
+        raise TrainingSkipped(
+            "Ainda faltam campos no ThingsBoard: " + ", ".join(missing)
+            + ". O firmware precisa registrar eventos rotulados antes do treinamento."
         )
 
     df = raw.copy()
@@ -112,6 +116,10 @@ def prepare_data(raw):
     df = df.dropna(subset=["ts", "session_id", "correct_action", *FEATURES])
     df = df[df["correct_action"].isin(ACTIONS)].copy()
     df = df[df["target_max_lpm"] > df["target_min_lpm"]]
+    if df.empty:
+        raise TrainingSkipped(
+            "Não há eventos regime_change com rótulos válidos no período consultado."
+        )
     return df
 
 
@@ -186,17 +194,17 @@ def main():
     base, session = thingsboard_session()
     raw = fetch_history(base, session, device_id, lookback)
     if raw.empty:
-        raise RuntimeError("Nenhuma telemetria encontrada no período.")
+        raise TrainingSkipped("Nenhuma telemetria encontrada no período consultado.")
     df = prepare_data(raw)
     if len(df) < min_samples:
-        raise RuntimeError(f"Há {len(df)} exemplos rotulados; mínimo: {min_samples}.")
+        raise TrainingSkipped(f"Há {len(df)} exemplos rotulados; mínimo: {min_samples}.")
     counts = df["correct_action"].value_counts()
     lacking = [a for a in ACTIONS if counts.get(a, 0) < min_per_action]
     if lacking:
         detail = ", ".join(f"{a}={counts.get(a, 0)}" for a in ACTIONS)
-        raise RuntimeError(f"Poucos exemplos por ação ({detail}); mínimo por ação: {min_per_action}.")
+        raise TrainingSkipped(f"Poucos exemplos por ação ({detail}); mínimo por ação: {min_per_action}.")
     if df["session_id"].nunique() < min_sessions:
-        raise RuntimeError(f"São necessárias {min_sessions} sessões diferentes.")
+        raise TrainingSkipped(f"São necessárias {min_sessions} sessões diferentes.")
 
     X, y, groups = df[FEATURES], df["correct_action"], df["session_id"]
     splitter = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42)
@@ -204,7 +212,7 @@ def main():
     X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
     y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
     if set(y_train.unique()) != set(ACTIONS):
-        raise RuntimeError("O treino ficou sem uma das ações; colete mais sessões rotuladas.")
+        raise TrainingSkipped("A divisão por sessões deixou uma ação fora do treino; colete mais sessões rotuladas.")
 
     model = DecisionTreeClassifier(
         max_depth=4,
@@ -247,6 +255,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except TrainingSkipped as exc:
+        # Sem dados rotulados é uma condição esperada no início do projeto.
+        # Status 0 mantém o workflow verde, mas nenhum modelo é criado.
+        print(f"::notice title=Treinamento pulado::{exc}")
+        sys.exit(0)
     except requests.HTTPError as exc:
         code = exc.response.status_code if exc.response is not None else "?"
         print(f"Erro HTTP ThingsBoard ({code}); revise URL, acesso e segredos.", file=sys.stderr)
