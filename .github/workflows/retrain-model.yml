@@ -19,9 +19,10 @@ jobs:
       TB_USERNAME: ${{ secrets.TB_USERNAME }}
       TB_PASSWORD: ${{ secrets.TB_PASSWORD }}
       TRAINING_LOOKBACK_DAYS: "90"
-      MIN_TRAINING_SAMPLES: "60"
+      MIN_TRAINING_SAMPLES: "140"
       MIN_SAMPLES_PER_ACTION: "10"
       MIN_SESSIONS: "4"
+      MIN_BALANCED_ACCURACY: "0.70"
     steps:
       - name: Baixar repositorio
         uses: actions/checkout@v4
